@@ -14,64 +14,83 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CRAFT_ROOT: C:\CraftRoot
+  KL_VERSION: "27.03.70"
+
 jobs:
   msi:
     name: Klyp MSI
     runs-on: windows-2022
-    env:
-      CRAFT_ROOT: C:\CraftRoot
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
+
+      - name: Find Klyp source directory
+        shell: pwsh
+        run: |
+          if (Test-Path "kdenlive-master/CMakeLists.txt") {
+            $src = "kdenlive-master"
+          } else {
+            $src = "."
+          }
+          "KLYP_SRC=$src" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Klyp source directory: $src"
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      - name: Restore Craft cache
-        id: craft-cache
-        uses: actions/cache/restore@v4
+      # Cache only the Craft download cache (source tarballs and prebuilt
+      # packages). Caching all of CraftRoot is too big and makes the job fail.
+      - name: Cache Craft downloads
+        uses: actions/cache@v4
         with:
-          path: ${{ env.CRAFT_ROOT }}
-          key: ${{ runner.os }}-craft-msvc-${{ hashFiles('.github/workflows/build-windows-msi.yml') }}
+          path: ${{ env.CRAFT_ROOT }}\download
+          key: craft-download-${{ runner.os }}-${{ hashFiles('**/build-windows-msi.yml') }}
           restore-keys: |
-            ${{ runner.os }}-craft-msvc-
+            craft-download-${{ runner.os }}-
 
       - name: Bootstrap KDE Craft
-        if: steps.craft-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
-          git clone --depth 1 https://github.com/KDE/craft.git craft-src
-          python craft-src/setup/CraftBootstrap.py --prefix "$env:CRAFT_ROOT" --branch master --use-defaults
-
-      - name: Save Craft cache
-        if: steps.craft-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ env.CRAFT_ROOT }}
-          key: ${{ runner.os }}-craft-msvc-${{ hashFiles('.github/workflows/build-windows-msi.yml') }}
+          if (-not (Test-Path "$env:CRAFT_ROOT\craft\craftenv.ps1")) {
+            git clone --depth 1 https://github.com/KDE/craft.git craft-src
+            python craft-src/setup/CraftBootstrap.py --prefix "$env:CRAFT_ROOT" --branch master --use-defaults
+          }
 
       - name: Build Klyp
         shell: pwsh
         run: |
           . "$env:CRAFT_ROOT\craft\craftenv.ps1"
           craft --install-deps kdenlive
-          craft --options kdenlive.srcDir="$env:GITHUB_WORKSPACE" kdenlive
+          craft --options kdenlive.srcDir="$env:GITHUB_WORKSPACE\$env:KLYP_SRC" kdenlive
 
+      # Fetch WiX 3.14.1 directly so the version is fixed.
       - name: Install WiX Toolset
         shell: pwsh
         run: |
-          choco install wixtoolset --version=3.14.1 -y --no-progress
-          echo "C:\Program Files (x86)\WiX Toolset v3.14\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $zip = Join-Path $env:RUNNER_TEMP "wix314-binaries.zip"
+          $dir = Join-Path $env:RUNNER_TEMP "wix314"
+          if (-not (Test-Path (Join-Path $dir "candle.exe"))) {
+            Invoke-WebRequest -Uri "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip" -OutFile $zip
+            Expand-Archive -Path $zip -DestinationPath $dir -Force
+          }
+          if (-not (Test-Path (Join-Path $dir "candle.exe"))) {
+            throw "WiX candle.exe not found in $dir"
+          }
+          "WIX=$dir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Build MSI with CPack/WiX
         shell: pwsh
         run: |
-          cmake -S packaging/windows/msi -B build-msi `
+          cmake -S "$env:KLYP_SRC/packaging/windows/msi" -B build-msi `
             -DKL_ROOT="$env:CRAFT_ROOT" `
-            -DKL_VERSION="27.03.70"
-          cpack --config build-msi/CPackConfig.cmake -G WIX
+            -DKL_VERSION="$env:KL_VERSION" `
+            -DCPACK_WIX_ROOT="$env:WIX"
+          cpack --config build-msi/CPackConfig.cmake -G WIX -B build-msi
 
       - name: Collect artifacts
         shell: pwsh
@@ -86,3 +105,30 @@ jobs:
           name: Klyp-MSI
           path: out/*.msi
           if-no-files-found: error
+
+      - name: Show error details on failure
+        if: failure()
+        shell: pwsh
+        run: |
+          Write-Host "=== Job summary of failed step ==="
+          "Job failed. See the step above for the error." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          if (Test-Path "$env:CRAFT_ROOT\tmp") {
+            $log = Get-ChildItem "$env:CRAFT_ROOT\tmp" -Filter *.log -ErrorAction SilentlyContinue |
+              Sort-Object LastWriteTime | Select-Object -Last 1
+            if ($log) {
+              Write-Host "=== Last 150 lines of $($log.FullName) ==="
+              Get-Content $log.FullName -Tail 150
+            }
+          }
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: craft-logs
+          path: |
+            C:\CraftRoot\tmp\*.log
+            build-msi\*.wixobj
+            build-msi\*.wxs
+            build-msi\*.wixpdb
+          if-no-files-found: ignore
