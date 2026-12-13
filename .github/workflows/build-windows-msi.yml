@@ -1,0 +1,88 @@
+# Build a Windows .msi installer for Klyp.
+# 1. KDE Craft builds Klyp and all dependencies (Qt 6, KF 6, MLT, ...) into
+#    %CRAFT_ROOT% with MSVC.
+# 2. CPack + WiX wraps that install tree into a single .msi database.
+name: Build Windows MSI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  msi:
+    name: Klyp MSI
+    runs-on: windows-2022
+    env:
+      CRAFT_ROOT: C:\CraftRoot
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Restore Craft cache
+        id: craft-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.CRAFT_ROOT }}
+          key: ${{ runner.os }}-craft-msvc-${{ hashFiles('.github/workflows/build-windows-msi.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-craft-msvc-
+
+      - name: Bootstrap KDE Craft
+        if: steps.craft-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          git clone --depth 1 https://github.com/KDE/craft.git craft-src
+          python craft-src/setup/CraftBootstrap.py --prefix "$env:CRAFT_ROOT" --branch master --use-defaults
+
+      - name: Save Craft cache
+        if: steps.craft-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.CRAFT_ROOT }}
+          key: ${{ runner.os }}-craft-msvc-${{ hashFiles('.github/workflows/build-windows-msi.yml') }}
+
+      - name: Build Klyp
+        shell: pwsh
+        run: |
+          . "$env:CRAFT_ROOT\craft\craftenv.ps1"
+          craft --install-deps kdenlive
+          craft --options kdenlive.srcDir="$env:GITHUB_WORKSPACE" kdenlive
+
+      - name: Install WiX Toolset
+        shell: pwsh
+        run: |
+          choco install wixtoolset --version=3.14.1 -y --no-progress
+          echo "C:\Program Files (x86)\WiX Toolset v3.14\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build MSI with CPack/WiX
+        shell: pwsh
+        run: |
+          cmake -S packaging/windows/msi -B build-msi `
+            -DKL_ROOT="$env:CRAFT_ROOT" `
+            -DKL_VERSION="27.03.70"
+          cpack --config build-msi/CPackConfig.cmake -G WIX
+
+      - name: Collect artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Get-ChildItem -Path build-msi -Recurse -Include *.msi | Copy-Item -Destination out
+          Get-ChildItem out
+
+      - name: Upload MSI
+        uses: actions/upload-artifact@v4
+        with:
+          name: Klyp-MSI
+          path: out/*.msi
+          if-no-files-found: error

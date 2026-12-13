@@ -1,0 +1,78 @@
+# Build a Linux AppImage for Klyp using KDE Craft.
+# Craft installs Qt 6, KDE Frameworks 6, MLT and all other dependencies, then
+# packages the app together with the dependencies into a single .AppImage.
+name: Build AppImage (Linux)
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  appimage:
+    name: Klyp AppImage
+    runs-on: ubuntu-24.04
+    env:
+      CRAFT_ROOT: ${{ github.workspace }}/CraftRoot
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install base packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build python3 \
+            git pkg-config
+          # AppImage runtime needs libfuse2 (name differs on 24.04)
+          sudo apt-get install -y libfuse2 || sudo apt-get install -y libfuse2t64
+
+      - name: Restore Craft cache
+        id: craft-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.CRAFT_ROOT }}
+          key: ${{ runner.os }}-craft-appimage-${{ hashFiles('.github/workflows/build-appimage.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-craft-appimage-
+
+      - name: Bootstrap KDE Craft
+        if: steps.craft-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 https://github.com/KDE/craft.git craft-src
+          python3 craft-src/setup/CraftBootstrap.py \
+            --prefix "$CRAFT_ROOT" --branch master --use-defaults
+
+      - name: Save Craft cache
+        if: steps.craft-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.CRAFT_ROOT }}
+          key: ${{ runner.os }}-craft-appimage-${{ hashFiles('.github/workflows/build-appimage.yml') }}
+
+      - name: Build and package Klyp
+        run: |
+          source "$CRAFT_ROOT/craft/craftenv.sh"
+          # Grab prebuilt dependencies (Qt6, KF6, MLT, ...) from the KDE cache
+          craft --install-deps kdenlive
+          # Build our fork from the checked-out source
+          craft --options kdenlive.srcDir="$GITHUB_WORKSPACE" kdenlive
+          # Produce the AppImage
+          craft --package kdenlive
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p out
+          find "$CRAFT_ROOT/tmp" -maxdepth 1 -iname '*.AppImage' -exec cp {} out/ \;
+          ls -la out
+
+      - name: Upload AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: Klyp-AppImage
+          path: out/*.AppImage
+          if-no-files-found: error
